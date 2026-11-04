@@ -363,6 +363,24 @@ async function dbDismissReminder(date){
 }
 
 // ---------------------------------------------------------------------
+// HISTÓRICO DE EDIÇÕES (audit log)
+// ---------------------------------------------------------------------
+// Registra uma ação em texto já pronto pra exibir — nunca deixa a ação
+// principal falhar por causa disso (log é "nice to have", não crítico).
+async function dbLogAudit(description){
+  try{
+    const { error } = await supabaseClient.from('audit_log').insert({ user_id: currentUser.id, description });
+    if(error) console.error('audit log falhou:', error);
+  }catch(e){ console.error('audit log falhou:', e); }
+}
+async function dbListAuditLog(limit=200){
+  const { data, error } = await supabaseClient.from('audit_log')
+    .select('*').order('created_at', { ascending:false }).limit(limit);
+  if(error) throw error;
+  return data || [];
+}
+
+// ---------------------------------------------------------------------
 // CARREGAMENTO INICIAL — busca tudo de uma vez e devolve no formato
 // que o resto do app.js já espera (mesma forma do antigo `state`).
 // ---------------------------------------------------------------------

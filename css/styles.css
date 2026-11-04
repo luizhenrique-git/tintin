@@ -243,6 +243,11 @@
     display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid #F0EAD9;font-size:13.5px;
   }
   .daydetail-row:last-child{border-bottom:none;}
+  .historico-list{max-height:60vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;}
+  .historico-item{background:var(--cream);border-radius:10px;padding:10px 12px;}
+  .historico-item .h-desc{font-size:13.5px;color:var(--ink);line-height:1.4;}
+  .historico-item .h-when{font-size:11px;color:var(--muted);margin-top:4px;}
+  .historico-empty{color:var(--muted);font-size:13.5px;text-align:center;padding:30px 10px;}
   .daydetail-row .ddesc{flex:1;min-width:0;}
   .daydetail-row .damt{font-weight:700;white-space:nowrap;}
   .daydetail-row.previsto .damt{color:var(--muted);}

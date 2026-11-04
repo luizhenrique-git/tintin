@@ -1043,6 +1043,34 @@ guardAsyncClick(document.getElementById('btnDeleteMonthNote'), async ()=>{
   showToast('observação excluída', true);
 });
 
+/* ---------------- Histórico de edições (audit log) ---------------- */
+const historicoOverlay = document.getElementById('historicoModalOverlay');
+function fmtDateTimeBR(iso){
+  const d = new Date(iso);
+  return d.toLocaleDateString('pt-BR') + ' às ' + d.toLocaleTimeString('pt-BR', {hour:'2-digit', minute:'2-digit'});
+}
+async function openHistoricoModal(){
+  historicoOverlay.classList.add('open');
+  const listEl = document.getElementById('historicoList');
+  listEl.innerHTML = '<div class="historico-empty">carregando...</div>';
+  try{
+    const entries = await dbListAuditLog();
+    listEl.innerHTML = entries.length
+      ? entries.map(e=>`
+        <div class="historico-item">
+          <div class="h-desc">${escapeHtml(e.description)}</div>
+          <div class="h-when">${fmtDateTimeBR(e.created_at)}</div>
+        </div>`).join('')
+      : '<div class="historico-empty">nenhuma ação registrada ainda.</div>';
+  }catch(err){
+    listEl.innerHTML = '<div class="historico-empty">erro ao carregar o histórico — tenta de novo.</div>';
+  }
+}
+function closeHistoricoModal(){ historicoOverlay.classList.remove('open'); }
+document.getElementById('btnHistoricoEdicoes').addEventListener('click', openHistoricoModal);
+document.getElementById('historicoModalClose').addEventListener('click', closeHistoricoModal);
+historicoOverlay.addEventListener('click', (e)=>{ if(e.target===historicoOverlay) closeHistoricoModal(); });
+
 function renderBar(){
   const months = [];
   let m = currentMonth;
@@ -1622,6 +1650,7 @@ document.getElementById('saldosTableBody').addEventListener('change', async (e)=
   try{ await dbSetSaldoInicialOverride(month, val); }catch(err){ showToast('erro ao salvar: '+(err.message||'')); }
   await persistSaldoInicialOverrides();
   renderSaldos();
+  dbLogAudit(`alterou o saldo inicial de ${monthLabelOf(month)} ${hadOverride?`de ${fmtBRL(oldVal)} `:''}para ${fmtBRL(val)} (manual)`);
   showToast('tintin! saldo inicial atualizado', true);
 });
 document.getElementById('saldosTableBody').addEventListener('keydown', (e)=>{
@@ -1641,6 +1670,7 @@ window.resetSaldoInicial = async function(month){
   try{ await dbDeleteSaldoInicialOverride(month); }catch(err){ showToast('erro ao resetar: '+(err.message||'')); }
   await persistSaldoInicialOverrides();
   renderSaldos();
+  dbLogAudit(`resetou o saldo inicial manual de ${monthLabelOf(month)} (volta a ser calculado pela previsão)`);
   showToast('saldo inicial voltou a ser calculado pela previsão', true);
 };
 const dayDetailsOverlay = document.getElementById('dayDetailsOverlay');
@@ -1903,6 +1933,8 @@ guardAsyncClick(document.getElementById('budgetSaveBtn'), async (e)=>{
         applyToAll = choice==='extra';
       }
 
+      const oldAmount = item.amount;
+      const oldDesc = item.desc;
       pushUndo();
       if(applyToAll){
         // categoria/descrição/valor/orçamento-variável propagam pra série toda.
@@ -1910,6 +1942,7 @@ guardAsyncClick(document.getElementById('budgetSaveBtn'), async (e)=>{
         // item continua no seu próprio mês/ano, só ajustando pra itens variáveis
         // (que não têm um dia fixo, então a data não se aplica a eles).
         const newDay = isVariable ? null : parseInt(date.slice(8,10), 10);
+        const affectedMonths = seriesItems.map(b=>monthLabelOf(b.month)).join(', ');
         seriesItems.forEach(b=>{
           Object.assign(b, { category, desc, amount, variable: isVariable });
           if(!isVariable && newDay){
@@ -1917,8 +1950,10 @@ guardAsyncClick(document.getElementById('budgetSaveBtn'), async (e)=>{
             b.date = b.month+'-'+String(clampedDay).padStart(2,'0');
           }
         });
+        dbLogAudit(`editou "${oldDesc}" (${itemTypeLabel} prevista) de ${fmtBRL(oldAmount)} para ${fmtBRL(amount)} em TODAS as ${seriesItems.length} ocorrências da série (${affectedMonths})`);
       } else {
         Object.assign(item, { category, desc, amount, date, month: date.slice(0,7), variable: isVariable });
+        dbLogAudit(`editou "${oldDesc}" (${itemTypeLabel} prevista) de ${fmtBRL(oldAmount)} para ${fmtBRL(amount)}, só em ${monthLabelOf(date.slice(0,7))}`);
       }
       await persistBudgetItems();
       closeBudgetModal();
@@ -1944,6 +1979,9 @@ guardAsyncClick(document.getElementById('budgetSaveBtn'), async (e)=>{
     renderPrevisao();
     if(previsaoMonth===currentMonth) renderDashboard();
     const typeLabel = budgetModalType==='receita' ? 'receita' : 'despesa';
+    dbLogAudit(times>1
+      ? `criou "${desc}" (${typeLabel} prevista, ${fmtBRL(amount)}) em ${times} meses a partir de ${monthLabelOf(date.slice(0,7))}`
+      : `criou "${desc}" (${typeLabel} prevista, ${fmtBRL(amount)}) em ${monthLabelOf(date.slice(0,7))}`);
     showToast(times>1 ? `tintin! ${typeLabel} prevista para ${times} meses` : `tintin! ${typeLabel} prevista adicionada`, true);
   }catch(err){
     showToast('erro ao salvar: '+(err && err.message ? err.message : 'tente novamente'));
@@ -1973,8 +2011,10 @@ window.deleteBudgetItem = async function(id){
   pushUndo();
   if(choice==='extra'){
     state.budgetItems = state.budgetItems.filter(b=>b.seriesId!==item.seriesId);
+    dbLogAudit(`excluiu "${item.desc}" (${label} prevista, ${fmtBRL(item.amount)}) em TODAS as ${seriesItems.length} ocorrências da série`);
   } else {
     state.budgetItems = state.budgetItems.filter(b=>b.id!==id);
+    dbLogAudit(`excluiu "${item.desc}" (${label} prevista, ${fmtBRL(item.amount)}) de ${monthLabelOf(item.month)}`);
   }
   await persistBudgetItems();
   renderPrevisao();
@@ -2327,6 +2367,7 @@ window.openEdit = function(id){
   openModal();
 };
 window.deleteTx = async function(id){
+  const tx = state.transactions.find(t=>t.id===id);
   const ok = await showDialog({title:'excluir lançamento', message:'excluir este lançamento?', okLabel:'excluir'});
   if(!ok) return;
   pushUndo();
@@ -2334,6 +2375,7 @@ window.deleteTx = async function(id){
   await persistTx();
   renderRealizado();
   renderDashboard();
+  if(tx) dbLogAudit(`excluiu lançamento "${tx.desc}" (${tx.type}, ${fmtBRL(tx.amount)}) de ${fmtDate(tx.date)}`);
   showToast('lançamento excluído', true);
 };
 
@@ -2378,10 +2420,13 @@ guardAsyncClick(document.getElementById('txSaveBtn'), async (e)=>{
     }
 
     let addedCount = 1;
+    let auditMsg;
     pushUndo();
     if(editingId){
       const t = state.transactions.find(x=>x.id===editingId);
+      const oldAmount = t.amount, oldDesc = t.desc;
       Object.assign(t, { date, desc, category, amount, type: modalType, tags });
+      auditMsg = `editou lançamento "${oldDesc}" de ${fmtBRL(oldAmount)} para ${fmtBRL(amount)} (${fmtDate(date)})`;
     } else {
       const nextId = () => crypto.randomUUID();
       state.transactions.push({ id: nextId(), date, desc, category, amount, type: modalType, tags });
@@ -2394,6 +2439,9 @@ guardAsyncClick(document.getElementById('txSaveBtn'), async (e)=>{
         }
         addedCount = 12;
       }
+      auditMsg = addedCount>1
+        ? `criou lançamento "${desc}" (${modalType}, ${fmtBRL(amount)}) repetindo em ${addedCount} ocorrências a partir de ${fmtDate(date)}`
+        : `criou lançamento "${desc}" (${modalType}, ${fmtBRL(amount)}) em ${fmtDate(date)}`;
     }
     await persistTx();
     closeModal();
@@ -2403,6 +2451,7 @@ guardAsyncClick(document.getElementById('txSaveBtn'), async (e)=>{
     renderDashboard();
     renderRealizado();
     renderSaldos();
+    dbLogAudit(auditMsg);
     showToast(addedCount>1 ? `tintin! ${addedCount} lançamentos criados` : 'tintin! lançamento salvo', true);
   }catch(err){
     showToast('erro ao salvar: ' + (err && err.message ? err.message : 'tente novamente'));
