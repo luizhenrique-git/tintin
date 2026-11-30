@@ -194,13 +194,26 @@ async function dbCreateTransaction(tx){
   return data.id;
 }
 
-async function dbUpdateTransaction(id, tx){
-  const categoryId = categoryIdByName(tx.category, tx.type);
-  if(!categoryId) throw new Error(`categoria "${tx.category}" não existe`);
-  const { error } = await supabaseClient.from('transactions').update({
-    category_id: categoryId, date: tx.date, description: tx.desc,
-    type: tx.type, amount: tx.amount, tags: tx.tags || [],
-  }).eq('id', id);
+// `fields` (opcional): lista dos campos do app que mudaram (ex: ['amount']).
+// Quando informada, grava SÓ essas colunas — assim uma tela aberta há tempo
+// (ex: o celular carregado antes de uma edição feita no PC) nunca regrava
+// valores antigos em campos que ela não mexeu. Sem `fields`, grava tudo.
+async function dbUpdateTransaction(id, tx, fields){
+  const all = !fields;
+  const has = f => all || fields.includes(f);
+  const patch = {};
+  if(has('category') || has('type')){
+    const categoryId = categoryIdByName(tx.category, tx.type);
+    if(!categoryId) throw new Error(`categoria "${tx.category}" não existe`);
+    patch.category_id = categoryId;
+  }
+  if(has('date')) patch.date = tx.date;
+  if(has('desc')) patch.description = tx.desc;
+  if(has('type')) patch.type = tx.type;
+  if(has('amount')) patch.amount = tx.amount;
+  if(has('tags')) patch.tags = tx.tags || [];
+  if(Object.keys(patch).length===0) return;
+  const { error } = await supabaseClient.from('transactions').update(patch).eq('id', id);
   if(error) throw error;
 }
 
@@ -244,14 +257,25 @@ async function dbCreateBudgetItem(item){
   return data.id;
 }
 
-async function dbUpdateBudgetItem(id, item){
-  const categoryId = categoryIdByName(item.category, item.type);
-  if(!categoryId) throw new Error(`categoria "${item.category}" não existe`);
-  const { error } = await supabaseClient.from('budget_items').update({
-    category_id: categoryId, description: item.desc, amount: item.amount,
-    type: item.type, month: item.month, date: item.date || null,
-    is_variable: !!item.variable, is_paid: !!item.paid,
-  }).eq('id', id);
+// `fields` (opcional): mesma ideia do dbUpdateTransaction — grava só o que mudou.
+async function dbUpdateBudgetItem(id, item, fields){
+  const all = !fields;
+  const has = f => all || fields.includes(f);
+  const patch = {};
+  if(has('category') || has('type')){
+    const categoryId = categoryIdByName(item.category, item.type);
+    if(!categoryId) throw new Error(`categoria "${item.category}" não existe`);
+    patch.category_id = categoryId;
+  }
+  if(has('desc')) patch.description = item.desc;
+  if(has('amount')) patch.amount = item.amount;
+  if(has('type')) patch.type = item.type;
+  if(has('month')) patch.month = item.month;
+  if(has('date')) patch.date = item.date || null;
+  if(has('variable')) patch.is_variable = !!item.variable;
+  if(has('paid')) patch.is_paid = !!item.paid;
+  if(Object.keys(patch).length===0) return;
+  const { error } = await supabaseClient.from('budget_items').update(patch).eq('id', id);
   if(error) throw error;
 }
 
@@ -367,8 +391,20 @@ async function dbDismissReminder(date){
 // ---------------------------------------------------------------------
 // Registra uma ação em texto já pronto pra exibir — nunca deixa a ação
 // principal falhar por causa disso (log é "nice to have", não crítico).
+// identifica o aparelho no texto do log — ajuda a diagnosticar quando a pessoa
+// usa PC e celular ao mesmo tempo (ex: uma tela desatualizada num deles)
+function auditDeviceLabel(){
+  try{
+    const ua = navigator.userAgent || '';
+    if(/Mobi|Android|iPhone|iPod/i.test(ua)) return 'celular';
+    if(/iPad|Tablet/i.test(ua) || (navigator.maxTouchPoints>1 && /Macintosh/.test(ua))) return 'tablet';
+    return 'computador';
+  }catch(e){ return ''; }
+}
 async function dbLogAudit(description){
   try{
+    const device = auditDeviceLabel();
+    if(device) description = `${description} · pelo ${device}`;
     const { error } = await supabaseClient.from('audit_log').insert({ user_id: currentUser.id, description });
     if(error) console.error('audit log falhou:', error);
   }catch(e){ console.error('audit log falhou:', e); }

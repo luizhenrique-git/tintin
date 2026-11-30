@@ -178,8 +178,19 @@ async function loadState(){
 // -----------------------------------------------------------------------
 let lastSyncedTransactions = [];
 let lastSyncedBudgetItems = [];
+// quantas gravações estão em andamento — o recarregamento automático (ver
+// refreshDataIfStale) espera elas terminarem pra não trocar o estado no meio
+let persistInFlight = 0;
+// lista dos campos que mudaram entre a versão sincronizada e a atual — usado pra
+// gravar só eles no banco (nunca reenviar campos que essa tela não alterou)
+function changedFields(oldObj, newObj, keys){
+  return keys.filter(k => JSON.stringify(oldObj[k]) !== JSON.stringify(newObj[k]));
+}
+const TX_SYNC_FIELDS = ['date','desc','category','type','amount','tags'];
+const BUDGET_SYNC_FIELDS = ['category','desc','amount','type','month','date','variable','paid'];
 
 async function persistTx(){
+  persistInFlight++;
   try{
     const oldById = new Map(lastSyncedTransactions.map(t=>[t.id, t]));
     const newIds = new Set(state.transactions.map(t=>t.id));
@@ -190,8 +201,9 @@ async function persistTx(){
       const old = oldById.get(tx.id);
       if(!old){
         tx.id = await dbCreateTransaction(tx);
-      } else if(JSON.stringify(old)!==JSON.stringify(tx)){
-        await dbUpdateTransaction(tx.id, tx);
+      } else {
+        const fields = changedFields(old, tx, TX_SYNC_FIELDS);
+        if(fields.length) await dbUpdateTransaction(tx.id, tx, fields);
       }
     }
     lastSyncedTransactions = JSON.parse(JSON.stringify(state.transactions));
@@ -202,10 +214,13 @@ async function persistTx(){
     // lançamento ficava só na tela, sumindo no próximo recarregamento —
     // porque na real nunca chegou a salvar no banco)
     throw e;
+  }finally{
+    persistInFlight--;
   }
 }
 
 async function persistBudgetItems(){
+  persistInFlight++;
   try{
     const oldById = new Map(lastSyncedBudgetItems.map(b=>[b.id, b]));
     const newIds = new Set(state.budgetItems.map(b=>b.id));
@@ -216,14 +231,17 @@ async function persistBudgetItems(){
       const old = oldById.get(item.id);
       if(!old){
         item.id = await dbCreateBudgetItem(item);
-      } else if(JSON.stringify(old)!==JSON.stringify(item)){
-        await dbUpdateBudgetItem(item.id, item);
+      } else {
+        const fields = changedFields(old, item, BUDGET_SYNC_FIELDS);
+        if(fields.length) await dbUpdateBudgetItem(item.id, item, fields);
       }
     }
     lastSyncedBudgetItems = JSON.parse(JSON.stringify(state.budgetItems));
   }catch(e){
     showToast('erro ao salvar previsão: '+(e.message||'tente novamente'));
     throw e; // mesmo motivo do persistTx(): não deixa o chamador seguir como se tivesse salvo
+  }finally{
+    persistInFlight--;
   }
 }
 
@@ -1728,14 +1746,28 @@ window.markBudgetItemPaid = async function(id){
     }
 
     pushUndo();
-    const nid = crypto.randomUUID();
-    state.transactions.push({
-      id: nid, date: item.date, desc: item.desc, category: item.category,
+    const newTx = {
+      id: crypto.randomUUID(), date: item.date, desc: item.desc, category: item.category,
       amount: finalAmount, type: item.type||'despesa', tags: ['pago-da-previsao']
-    });
+    };
+    state.transactions.push(newTx);
+    await persistTx(); // newTx.id passa a ser o id real do banco
+    // grava SÓ is_paid/paid_transaction_id — nunca a linha inteira da previsão.
+    // antes, o "pago" regravava valor/descrição/data com o que essa tela tinha
+    // em memória: num aparelho desatualizado (ex: celular aberto antes de uma
+    // edição feita no PC) isso desfazia a edição sem ninguém perceber.
+    try{
+      await dbMarkBudgetItemPaid(item.id, newTx.id);
+    }catch(markErr){
+      // não deixa o lançamento órfão (contaria em dobro com a previsão ainda pendente)
+      state.transactions = state.transactions.filter(t=>t!==newTx);
+      try{ await persistTx(); }catch(_){ /* persistTx já mostrou o erro */ }
+      throw markErr;
+    }
     item.paid = true; // stays in the month's fixed ceiling total, just excluded from "still pending" views
-    await persistTx();
-    await persistBudgetItems();
+    const synced = lastSyncedBudgetItems.find(b=>b.id===item.id);
+    if(synced) synced.paid = true;
+    dbLogAudit(`marcou como pago "${item.desc}" (${item.type==='receita'?'receita':'despesa'} prevista de ${fmtBRL(item.amount)}) com ${fmtBRL(finalAmount)} em ${fmtDate(item.date)}`);
     renderSaldos();
     renderRealizado();
     renderDashboard();
