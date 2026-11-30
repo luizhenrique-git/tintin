@@ -24,12 +24,14 @@ function fmtNumBR(v){
 //   saldoConta: number,
 //   ganhos: number,
 //   despesas: number,
+//   provisoes: number (opcional — parcelas das provisões do mês, saem da sobra),
 //   rendimento: null | { porDia:number, noMes:number, diasUteis:number }
 // }
 function gerarReciboTexto(mesRef, dados){
   const nomeMes = nomeMesCapitalizado(mesRef);
   const total = dados.investido + dados.saldoConta;
-  const sobra = dados.ganhos - dados.despesas;
+  const provisoes = dados.provisoes || 0;
+  const sobra = dados.ganhos - dados.despesas - provisoes;
 
   const linhas = [
     `>  Relatório ${nomeMes} - tintin. `,
@@ -40,6 +42,7 @@ function gerarReciboTexto(mesRef, dados){
     '> Planejamento',
     `Ganhos: ${fmtNumBR(dados.ganhos)}`,
     `Previsão próx. mês: ${fmtNumBR(dados.despesas)}`,
+    ...(provisoes>0 ? [`Provisões (caixinha): ${fmtNumBR(provisoes)}`] : []),
     `Sobra: ${fmtNumBR(sobra)}`,
   ];
 

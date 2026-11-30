@@ -69,6 +69,7 @@
       <button class="tab" data-tab="previsao">previsto</button>
       <button class="tab" data-tab="lancamentos">realizado</button>
       <button class="tab" data-tab="investimentos">investimentos</button>
+      <button class="tab" data-tab="provisoes" style="display:none;">provisões</button>
     </nav>
   </div>
   <button type="button" class="topbar-logout-icon" id="btnLogout" aria-label="sair da conta" title="sair da conta">
@@ -100,6 +101,10 @@
   <button type="button" class="bnav-item" data-tab="investimentos" aria-label="investimentos">
     <span class="bnav-icon"><svg viewBox="0 0 24 24" fill="none"><path d="M4 17l6-6 4 4 6-8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 7h5v5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
     <span class="bnav-label">investimentos</span>
+  </button>
+  <button type="button" class="bnav-item" data-tab="provisoes" aria-label="provisões" style="display:none;">
+    <span class="bnav-icon"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="8" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="2"/><path d="M3 12h18" stroke="currentColor" stroke-width="2"/><path d="M9 4h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M12 4v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
+    <span class="bnav-label">provisões</span>
   </button>
 </nav>
 
@@ -414,6 +419,35 @@
     </div>
   </section>
 
+  <!-- PROVISÕES (caixinhas pra gastos grandes previstos) -->
+  <section id="view-provisoes" class="view">
+    <div class="invest-hero prov-hero">
+      <div class="invest-hero-label">provisões · dinheiro separado pros gastos grandes que já vão chegar</div>
+      <div class="prov-hero-grid">
+        <div class="prov-hero-box">
+          <div class="prov-hero-sub">real (na caixinha)</div>
+          <div class="prov-hero-value real" id="provHeroReal">R$ 0,00</div>
+        </div>
+        <div class="prov-hero-box">
+          <div class="prov-hero-sub">objetivo</div>
+          <div class="prov-hero-value" id="provHeroMeta">R$ 0,00</div>
+          <div class="prov-hero-note" id="provHeroMetaNote"></div>
+        </div>
+      </div>
+      <div class="prov-hero-mes" id="provHeroMes"></div>
+      <div class="invest-hero-actions">
+        <button type="button" class="btn-cta" id="btnNovaProvisao" style="display:inline-flex;">+ nova provisão</button>
+      </div>
+    </div>
+    <div id="provAviso"></div>
+    <div class="panel" id="provPlanoPanel" style="display:none;">
+      <h3>quanto separar por mês</h3>
+      <p class="dialog-msg" style="margin:-8px 0 12px;">sai da sobra de cada mês — é o que deixa de ir pro investimento (já descontado no card "economia do mês" do painel).</p>
+      <div id="provPlanoMensal"></div>
+    </div>
+    <div id="provList" class="prov-list"></div>
+  </section>
+
   <div class="bulk-move-bar" id="bulkMoveBar">
     <span id="bulkMoveCount">0 selecionados</span>
     <select id="bulkMoveCategory"></select>
@@ -537,6 +571,37 @@
         <button type="button" class="btn-secondary" id="budgetModalCancel">cancelar</button>
         <button type="button" class="btn-primary" id="budgetSaveBtn">salvar</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- NOVA/EDITAR PROVISÃO -->
+<div class="modal-overlay" id="provisaoModalOverlay">
+  <div class="modal" style="max-width:420px;">
+    <button class="close-x" id="provisaoModalClose">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+    </button>
+    <h2 id="provModalTitle">nova provisão</h2>
+    <div class="field">
+      <label>pra quê</label>
+      <input type="text" id="provName" placeholder="ex: Páscoa, IPVA, casamento do Daniel">
+    </div>
+    <div class="field">
+      <label>valor total (R$)</label>
+      <input type="text" inputmode="decimal" id="provTarget" placeholder="0,00">
+    </div>
+    <div class="field">
+      <label>mês do gasto</label>
+      <input type="month" id="provDue">
+    </div>
+    <div class="field">
+      <label>começar a guardar em</label>
+      <input type="month" id="provStart">
+    </div>
+    <p class="prov-preview" id="provPreview"></p>
+    <div class="modal-actions">
+      <button type="button" class="btn-secondary" id="provisaoCancel">cancelar</button>
+      <button type="button" class="btn-primary" id="provisaoSaveBtn">salvar</button>
     </div>
   </div>
 </div>

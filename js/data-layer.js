@@ -386,6 +386,73 @@ async function dbDeleteMonthNote(month){
 }
 
 // ---------------------------------------------------------------------
+// PROVISÕES (caixinhas pra gastos grandes previstos — add-provisoes.sql)
+// ---------------------------------------------------------------------
+// Sem a migração rodada, devolve listas vazias (e marca `available:false`)
+// em vez de derrubar o carregamento do app inteiro.
+// liberação da funcionalidade por conta (coluna profiles.provisoes_enabled).
+// Qualquer erro (ex: migração não rodada) = desligado.
+async function dbGetProvisoesEnabled(){
+  try{
+    const { data, error } = await supabaseClient.from('profiles').select('provisoes_enabled').eq('id', currentUser.id).single();
+    if(error) return false;
+    return !!data.provisoes_enabled;
+  }catch(e){ return false; }
+}
+async function dbListProvisions(){
+  const [p, m] = await Promise.all([
+    supabaseClient.from('provisions').select('*').order('due_month'),
+    supabaseClient.from('provision_movements').select('*').order('created_at'),
+  ]);
+  if(p.error || m.error){
+    console.error('provisões indisponíveis (rodou add-provisoes.sql?):', p.error || m.error);
+    return { available:false, provisions:[], movements:[] };
+  }
+  return {
+    available: true,
+    provisions: (p.data||[]).map(r => ({
+      id: r.id, name: r.name, target: Number(r.target_amount),
+      startMonth: r.start_month, dueMonth: r.due_month, createdAt: r.created_at,
+    })),
+    movements: (m.data||[]).map(r => ({
+      id: r.id, provisionId: r.provision_id, kind: r.kind, month: r.month,
+      amount: Number(r.amount), desc: r.description || '', createdAt: r.created_at,
+    })),
+  };
+}
+async function dbCreateProvision(p){
+  const { data, error } = await supabaseClient.from('provisions').insert({
+    user_id: currentUser.id, name: p.name, target_amount: p.target,
+    start_month: p.startMonth, due_month: p.dueMonth,
+  }).select().single();
+  if(error) throw error;
+  return data.id;
+}
+async function dbUpdateProvision(id, p){
+  const { error } = await supabaseClient.from('provisions').update({
+    name: p.name, target_amount: p.target, start_month: p.startMonth, due_month: p.dueMonth,
+  }).eq('id', id);
+  if(error) throw error;
+}
+async function dbDeleteProvision(id){
+  // as movimentações vão junto (on delete cascade)
+  const { error } = await supabaseClient.from('provisions').delete().eq('id', id);
+  if(error) throw error;
+}
+async function dbCreateProvisionMovement(mv){
+  const { data, error } = await supabaseClient.from('provision_movements').insert({
+    user_id: currentUser.id, provision_id: mv.provisionId, kind: mv.kind,
+    month: mv.month, amount: mv.amount, description: mv.desc || null,
+  }).select().single();
+  if(error) throw error;
+  return data.id;
+}
+async function dbDeleteProvisionMovement(id){
+  const { error } = await supabaseClient.from('provision_movements').delete().eq('id', id);
+  if(error) throw error;
+}
+
+// ---------------------------------------------------------------------
 // FECHAMENTO DE MÊS
 // ---------------------------------------------------------------------
 async function dbListClosedMonths(){
@@ -453,7 +520,7 @@ async function loadAllData(){
   // se algo inesperado der errado aqui, segue com o nome padrão de fallback
   // (ver specialCategoryNames logo abaixo) em vez de derrubar o login inteiro
   try{ await ensureSpecialCategoriesExist(); }catch(e){ console.error('ensureSpecialCategoriesExist falhou:', e); }
-  const [categories, transactions, budgetItems, investedBase, saldoInicialOverrides, closedMonths, dismissedReminders, monthNotes] = await Promise.all([
+  const [categories, transactions, budgetItems, investedBase, saldoInicialOverrides, closedMonths, dismissedReminders, monthNotes, provisoes] = await Promise.all([
     dbListCategories(),
     dbListTransactions(),
     dbListBudgetItems(),
@@ -462,6 +529,9 @@ async function loadAllData(){
     dbListClosedMonths(),
     dbListDismissedReminders(),
     dbListMonthNotes(),
+    dbGetProvisoesEnabled().then(on => on
+      ? dbListProvisions().then(r => ({ ...r, enabled:true }))
+      : { enabled:false, available:false, provisions:[], movements:[] }),
   ]);
   // nome ATUAL da categoria marcada investimento/rendimento (pode não ser
   // literalmente "Investimento"/"Rendimento" se o dono da conta já tinha
@@ -471,5 +541,5 @@ async function loadAllData(){
     investimento: categoryNameByFlag('is_investimento') || 'Investimento',
     rendimento: categoryNameByFlag('is_rendimento') || 'Rendimento',
   };
-  return { categories, transactions, budgetItems, investedBase, saldoInicialOverrides, closedMonths, dismissedReminders, monthNotes, specialCategoryNames };
+  return { categories, transactions, budgetItems, investedBase, saldoInicialOverrides, closedMonths, dismissedReminders, monthNotes, provisoes, specialCategoryNames };
 }

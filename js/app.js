@@ -95,6 +95,10 @@ let state = {
   saldoInicialConfirmations: {}, // { "YYYY-MM": { at: ISO, bankValue: number } } — só pros meses com source 'banco'
   dismissedReminders: [],    // ["YYYY-MM-DD", ...] days whose bill reminder popup was already dismissed
   monthNotes: {},            // { "YYYY-MM": string } — observação livre do mês, mostrada no painel
+  provisions: [],            // [{ id, name, target, startMonth, dueMonth }] — caixinhas pra gastos grandes previstos
+  provisionMovements: [],    // [{ id, provisionId, kind:'parcela'|'avulso'|'uso', month, amount, desc }]
+  provisoesAvailable: true,  // false = migração add-provisoes.sql ainda não rodada
+  provisoesEnabled: false,   // liberado por conta (profiles.provisoes_enabled) — em teste
   specialCategories: { investimento: 'Investimento', rendimento: 'Rendimento' } // nomes atuais das categorias marcadas is_investimento/is_rendimento
 };
 // use essas em vez de comparar direto com 'Investimento'/'Rendimento' —
@@ -167,6 +171,11 @@ async function loadState(){
   state.closedMonths = data.closedMonths;
   state.dismissedReminders = data.dismissedReminders;
   state.monthNotes = data.monthNotes;
+  state.provisions = data.provisoes.provisions;
+  state.provisionMovements = data.provisoes.movements;
+  state.provisoesAvailable = data.provisoes.available;
+  state.provisoesEnabled = data.provisoes.enabled;
+  applyProvisoesFlag();
   state.specialCategories = data.specialCategoryNames;
   // snapshots usados pela sincronização incremental (diff) com o Supabase,
   // ver persistTx()/persistBudgetItems() logo abaixo
@@ -433,6 +442,7 @@ function selectTab(tabName){
   if(tabName==='saldos') renderSaldos();
   if(tabName==='previsao') renderPrevisao();
   if(tabName==='investimentos') renderInvestimentos();
+  if(tabName==='provisoes') renderProvisoes();
 }
 document.querySelectorAll('.tab, .bnav-item').forEach(btn=>{
   btn.addEventListener('click', ()=> selectTab(btn.dataset.tab));
@@ -633,12 +643,16 @@ function renderDashboard(){
   const rendimentoReal = monthTxReal.filter(t=>t.type==='receita' && t.category===catRendimento()).reduce((s,t)=>s+t.amount,0);
   const receitasSemRendimento = receitas - rendimentoReal;
   const resultadoDoMesReal = receitasSemRendimento - overrun - previstoProximo;
-  const economiaReal = resultadoDoMesReal + rendimentoReal;
+  // provisões: o que sai da sobra do mês pra caixinha dos gastos grandes (não vai pro investimento)
+  const provisoesReal = computeProvisoesDoMes(currentMonth, 'realizado');
+  const provisoesPrevisto = computeProvisoesDoMes(currentMonth, 'previsto');
+  const provisoesRow = v => v>0 ? `<div class="tip-row"><span>provisões (caixinha)</span><b>-${fmtBRL(v)}</b></div>` : '';
+  const economiaReal = resultadoDoMesReal + rendimentoReal - provisoesReal;
   const receitasPrevistasMes = computeBudgetTotal(currentMonth, 'receita');
   const rendimentoPrevisto = state.budgetItems.filter(b=>b.month===currentMonth && (b.type||'despesa')==='receita' && b.category===catRendimento()).reduce((s,b)=>s+b.amount,0);
   const receitasPrevistasSemRendimento = receitasPrevistasMes - rendimentoPrevisto;
   const resultadoDoMesPrevisto = receitasPrevistasSemRendimento - previstoProximo;
-  const economiaPrevista = resultadoDoMesPrevisto + rendimentoPrevisto;
+  const economiaPrevista = resultadoDoMesPrevisto + rendimentoPrevisto - provisoesPrevisto;
   const ecoEl = document.getElementById('statEconomia');
   const ecoSubEl = document.getElementById('statEconomiaSub');
   document.querySelectorAll('#economiaModeToggle button').forEach(b=>b.classList.toggle('active', b.dataset.em===economiaCardMode));
@@ -648,6 +662,7 @@ function renderDashboard(){
       ecoEl.className = 'stat-value ' + (economiaPrevista>=0?'pos':'neg');
       ecoSubEl.innerHTML = `<div class="tip-row"><span>resultado do mês</span><b>${fmtBRL(resultadoDoMesPrevisto)}</b></div>`
         + `<div class="tip-row"><span>rendimento</span><b>${fmtBRL(rendimentoPrevisto)}</b></div>`
+        + provisoesRow(provisoesPrevisto)
         + `<div class="tip-row total"><span>total</span><b>${fmtBRL(economiaPrevista)}</b></div>`;
     } else {
       ecoEl.textContent = 'sem previsão';
@@ -659,6 +674,7 @@ function renderDashboard(){
     ecoEl.className = 'stat-value ' + (economiaReal>=0?'pos':'neg');
     ecoSubEl.innerHTML = `<div class="tip-row"><span>resultado do mês</span><b>${fmtBRL(resultadoDoMesReal)}</b></div>`
       + `<div class="tip-row"><span>rendimento</span><b>${fmtBRL(rendimentoReal)}</b></div>`
+      + provisoesRow(provisoesReal)
       + `<div class="tip-row total"><span>total</span><b>${fmtBRL(economiaReal)}</b></div>`
       + (overrun>0 ? `<div class="tip-note">já descontado o estouro de ${fmtBRL(overrun)}</div>` : '')
       + (previstoProximo<=0 ? `<div class="tip-note">cadastre a previsão de ${monthLabelOf(nextMonth)} pra este número fazer sentido</div>` : '');
@@ -733,8 +749,9 @@ function computeEconomiaRealDoMes(ym){
   const rendimento = monthTxReal.filter(t=>t.type==='receita' && t.category===catRendimento()).reduce((s,t)=>s+t.amount,0);
   const receitasSemRendimento = receitas - rendimento;
   const resultadoDoMes = receitasSemRendimento - overrun - previstoProximo;
-  const economia = resultadoDoMes + rendimento;
-  return { receitas, despesas, overrun, previstoProximo, rendimento, resultadoDoMes, economia };
+  const provisoes = computeProvisoesDoMes(ym, 'realizado');
+  const economia = resultadoDoMes + rendimento - provisoes;
+  return { receitas, despesas, overrun, previstoProximo, rendimento, resultadoDoMes, provisoes, economia };
 }
 
 async function gerarRelatorioPDF(){
@@ -976,7 +993,10 @@ function coletarDadosRecibo(mesRef){
     }
   }
 
-  return { investido, saldoConta, ganhos, despesas, rendimento };
+  // parcelas das provisões previstas pro mês: saem da sobra antes de investir
+  const provisoes = computeProvisoesDoMes(mesRef, 'previsto');
+
+  return { investido, saldoConta, ganhos, despesas, provisoes, rendimento };
 }
 
 const reciboOverlay = document.getElementById('reciboModalOverlay');
@@ -1464,7 +1484,9 @@ function computeSimulacaoPatrimonio(startMonth, endMonth){
     const receita = computeBudgetTotal(m, 'receita');
     const despesaProximo = computeBudgetTotal(nextM, 'despesa');
     const hasPrevisao = receita>0 || despesaProximo>0;
-    months.push({ month:m, economia: receita-despesaProximo, hasPrevisao });
+    // o que vai pra caixinha das provisões nesse mês não vira investimento
+    const provisoes = computeProvisoesDoMes(m, 'previsto');
+    months.push({ month:m, economia: receita-despesaProximo-provisoes, provisoes, hasPrevisao });
     m = nextM;
   }
   const total = months.reduce((acc,mo)=> acc + (mo.hasPrevisao ? mo.economia : 0), startValue);
@@ -1534,7 +1556,7 @@ function renderSimResult(startMonth, endMonth){
   const monthRowsHtml = sim.months.map(mo=>`
     <div class="sim-month-row${mo.hasPrevisao?'':' empty'}">
       <span>${monthLabelOf(mo.month)}</span>
-      <span class="smv">${mo.hasPrevisao ? fmtBRL(mo.economia) : 'sem previsão'}</span>
+      <span class="smv">${mo.hasPrevisao ? fmtBRL(mo.economia) : 'sem previsão'}${mo.hasPrevisao && mo.provisoes>0 ? `<span class="sim-prov-note">já separado ${fmtBRL(mo.provisoes)} pras provisões</span>` : ''}</span>
     </div>`).join('');
   document.getElementById('simIntro').style.display = 'none';
   const resultEl = document.getElementById('simResult');
@@ -1559,6 +1581,371 @@ function renderSimResult(startMonth, endMonth){
   });
   document.getElementById('simDone').addEventListener('click', closeSimModal);
 }
+
+/* ---------------- Provisões (caixinhas pra gastos grandes previstos) ---------------- */
+// Pra cada gasto grande que já se sabe que vem (Páscoa, IPVA, casamento...), a
+// pessoa separa um pouco por mês até a data, numa caixinha fora do investimento.
+// - parcela guardada  = movimento 'parcela' gravado no mês (o "check")
+// - parcela pendente  = NÃO é gravada: é calculada na hora como
+//                       (valor total - já guardado) ÷ meses que ainda faltam,
+//                       então um valor avulso (13º, férias...) já redistribui sozinho
+// - 'uso'             = o gasto chegou e foi pago com o dinheiro da caixinha;
+//                       não entra no Realizado nem no teto do mês
+// O que vai pra caixinha num mês sai da "economia do mês" (a sobra que vira
+// investimento) — ver computeProvisoesDoMes(), usada no painel, PDF, recibo e simulação.
+function monthsBetween(a, b){
+  const out = [];
+  let m = a;
+  while(m <= b){ out.push(m); m = shiftMonth(m, 1); }
+  return out;
+}
+function monthShortLabel(ym){
+  const ab = ['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
+  const [y,m] = ym.split('-');
+  return ab[Number(m)-1]+'/'+y.slice(2);
+}
+function computeProvisionStatus(p){
+  const r2 = v => Math.round(v*100)/100;
+  const ymAtual = todayISO().slice(0,7);
+  const movs = state.provisionMovements.filter(m=>m.provisionId===p.id);
+  const guardado = r2(movs.filter(m=>m.kind!=='uso').reduce((s,m)=>s+m.amount,0));
+  const usado = r2(movs.filter(m=>m.kind==='uso').reduce((s,m)=>s+m.amount,0));
+  const saldo = r2(guardado - usado);
+  const falta = Math.max(0, r2(p.target - guardado));
+  const concluida = usado > 0; // o gasto já chegou e foi pago com a caixinha
+  const feitasPorMes = {};
+  movs.filter(m=>m.kind==='parcela').forEach(m=>{ (feitasPorMes[m.month] = feitasPorMes[m.month] || []).push(m); });
+  const meses = monthsBetween(p.startMonth, p.dueMonth);
+  const pendentes = concluida ? [] : meses.filter(m=>!feitasPorMes[m] && m>=ymAtual);
+  const valorParcela = (pendentes.length && falta>0) ? falta/pendentes.length : 0;
+  const parcelas = meses.map(m=>{
+    const feitas = feitasPorMes[m];
+    if(feitas) return { month:m, status:'feita', amount: r2(feitas.reduce((s,x)=>s+x.amount,0)), movs: feitas };
+    if(pendentes.includes(m)) return { month:m, status: valorParcela>0 ? 'pendente' : 'sobrando', amount: valorParcela };
+    return { month:m, status:'pulada', amount:0 };
+  });
+  // parcelas guardadas fora dos meses do plano (ex: plano editado depois) continuam valendo
+  Object.keys(feitasPorMes).filter(m=>!meses.includes(m)).forEach(m=>{
+    parcelas.push({ month:m, status:'feita', amount: r2(feitasPorMes[m].reduce((s,x)=>s+x.amount,0)), movs: feitasPorMes[m], foraDoPlano:true });
+  });
+  parcelas.sort((a,b)=>a.month.localeCompare(b.month));
+  const avulsos = movs.filter(m=>m.kind==='avulso');
+  const usos = movs.filter(m=>m.kind==='uso');
+  const atrasada = !concluida && falta>0 && pendentes.length===0; // passou do prazo e ainda falta
+  return { guardado, usado, saldo, falta, concluida, parcelas, pendentes, valorParcela, avulsos, usos, atrasada };
+}
+// quanto vai pra caixinha das provisões no mês `ym` (sai da sobra que viraria investimento)
+// 'realizado' = só o que já foi guardado (parcelas marcadas + avulsos daquele mês)
+// 'previsto'  = guardado + parcelas ainda pendentes previstas pra aquele mês
+function computeProvisoesDoMes(ym, modo){
+  let total = state.provisionMovements
+    .filter(m=>m.month===ym && m.kind!=='uso')
+    .reduce((s,m)=>s+m.amount, 0);
+  if(modo==='previsto'){
+    state.provisions.forEach(p=>{
+      const st = computeProvisionStatus(p);
+      if(st.pendentes.includes(ym)) total += st.valorParcela;
+    });
+  }
+  return Math.round(total*100)/100;
+}
+
+// funcionalidade em teste: só aparece pras contas com profiles.provisoes_enabled = true.
+// Pras demais, a aba some e nada muda nos cálculos (não há provisões carregadas).
+function applyProvisoesFlag(){
+  document.querySelectorAll('[data-tab="provisoes"]').forEach(b=>{ b.style.display = state.provisoesEnabled ? '' : 'none'; });
+  const view = document.getElementById('view-provisoes');
+  if(!state.provisoesEnabled && view && view.classList.contains('active')) selectTab('dashboard');
+}
+function renderProvisoes(){
+  if(!state.provisoesEnabled) return;
+  const aviso = document.getElementById('provAviso');
+  aviso.innerHTML = state.provisoesAvailable ? '' :
+    `<div class="sim-warning">as provisões ainda não estão ativas no banco de dados — rode o arquivo <b>supabase-schema/add-provisoes.sql</b> no SQL Editor do Supabase e recarregue a página.</div>`;
+  document.getElementById('btnNovaProvisao').disabled = !state.provisoesAvailable;
+
+  const ymAtual = todayISO().slice(0,7);
+  const lista = state.provisions.slice().sort((a,b)=>a.dueMonth.localeCompare(b.dueMonth) || a.name.localeCompare(b.name));
+  const status = new Map(lista.map(p=>[p.id, computeProvisionStatus(p)]));
+  const ativas = lista.filter(p=>!status.get(p.id).concluida);
+
+  // hero: real (dinheiro na caixinha hoje) x objetivo (soma das metas em aberto)
+  const real = lista.reduce((s,p)=>s+status.get(p.id).saldo, 0);
+  const objetivo = ativas.reduce((s,p)=>s+p.target, 0);
+  const faltaTotal = ativas.reduce((s,p)=>s+status.get(p.id).falta, 0);
+  const ultimoMes = ativas.length ? ativas[ativas.length-1].dueMonth : null;
+  document.getElementById('provHeroReal').textContent = fmtBRL(real);
+  document.getElementById('provHeroMeta').textContent = fmtBRL(objetivo);
+  document.getElementById('provHeroMetaNote').textContent = ultimoMes ? `até ${monthLabelOf(ultimoMes)}` : 'nenhuma provisão em aberto';
+  const doMes = computeProvisoesDoMes(ymAtual, 'previsto');
+  const jaGuardadoMes = computeProvisoesDoMes(ymAtual, 'realizado');
+  document.getElementById('provHeroMes').innerHTML = ativas.length
+    ? `separar em ${monthLabelOf(ymAtual).split(' de ')[0]}: <b>${fmtBRL(doMes)}</b>` + (jaGuardadoMes>0 ? ` · já guardado ${fmtBRL(jaGuardadoMes)}` : '') + (faltaTotal>0 ? ` · faltam ${fmtBRL(faltaTotal)} no total` : '')
+    : 'crie uma provisão pra cada gasto grande que já sabe que vem';
+
+  // plano mês a mês: quanto sai da sobra de cada mês pra caixinha (= quanto deixa de ir pro investimento)
+  const planoEl = document.getElementById('provPlanoMensal');
+  const planoPanel = document.getElementById('provPlanoPanel');
+  if(!ativas.length){
+    planoPanel.style.display = 'none';
+  } else {
+    planoPanel.style.display = '';
+    const fim = ativas.reduce((mx,p)=>p.dueMonth>mx?p.dueMonth:mx, ymAtual);
+    planoEl.innerHTML = monthsBetween(ymAtual, fim).map(ym=>{
+      const partes = [];
+      let feito = true, total = 0;
+      ativas.forEach(p=>{
+        const parc = status.get(p.id).parcelas.find(x=>x.month===ym && (x.status==='feita' || x.status==='pendente'));
+        if(!parc) return;
+        total += parc.amount;
+        if(parc.status!=='feita') feito = false;
+        partes.push(`${escapeHtml(p.name)} ${fmtBRL(parc.amount)}`);
+      });
+      const avulsoMes = state.provisionMovements.filter(m=>m.month===ym && m.kind==='avulso').reduce((s,m)=>s+m.amount,0);
+      if(avulsoMes>0){ total += avulsoMes; partes.push(`avulso ${fmtBRL(avulsoMes)}`); }
+      if(total<=0) return '';
+      return `<div class="sim-month-row prov-plano-row${feito?' feito':''}">
+        <span>${monthLabelOf(ym)}${feito?' <span class="prov-ok">✓ guardado</span>':''}<span class="prov-plano-det">${partes.join(' · ')}</span></span>
+        <span class="smv">${fmtBRL(total)}</span>
+      </div>`;
+    }).join('') || `<div class="prev-empty">nada a separar nos próximos meses</div>`;
+  }
+
+  // cards
+  const listEl = document.getElementById('provList');
+  if(!lista.length){
+    listEl.innerHTML = state.provisoesAvailable ? `<div class="panel"><div class="prev-empty">nenhuma provisão ainda — ex: Páscoa, R$ 1.000 em março, guardando um pouco por mês até lá</div></div>` : '';
+    return;
+  }
+  listEl.innerHTML = lista.map(p=>{
+    const st = status.get(p.id);
+    const pct = p.target>0 ? Math.max(0, Math.min(100, st.guardado/p.target*100)) : 0;
+    let situacao;
+    if(st.concluida) situacao = `<span class="prov-tag done">gasto pago com a caixinha</span>`;
+    else if(st.falta<=0) situacao = `<span class="prov-tag done">meta atingida</span>`;
+    else if(st.atrasada) situacao = `<span class="prov-tag late">prazo passou e faltam ${fmtBRL(st.falta)}</span>`;
+    else situacao = `<span class="prov-tag">faltam ${fmtBRL(st.falta)}</span>`;
+    const parcelasHtml = st.parcelas.map(x=>{
+      const clickable = !st.concluida && (x.status==='feita' || x.status==='pendente' || x.status==='pulada');
+      const label = (x.status==='feita' || x.status==='pendente') ? fmtBRL(x.amount)
+        : x.status==='pulada' ? 'não guardado'
+        : '—';
+      const title = x.status==='feita' ? 'guardado — toque pra desmarcar' : x.status==='pulada' ? 'mês passou sem guardar — toque se guardou' : 'toque quando guardar';
+      return `<button type="button" class="prov-parcela ${x.status}" ${clickable?`onclick="toggleParcelaProvisao('${p.id}','${x.month}')"`:'disabled'} title="${title}">
+        <span class="prov-check">${x.status==='feita'?'<svg viewBox="0 0 24 24" fill="none"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>':''}</span>
+        <span class="prov-parcela-mes">${monthShortLabel(x.month)}</span>
+        <span class="prov-parcela-val">${label}</span>
+      </button>`;
+    }).join('');
+    const extras = [
+      ...st.avulsos.map(m=>({ m, sinal:'+', txt:`avulso${m.desc?' — '+escapeHtml(m.desc):''}`, cls:'pos' })),
+      ...st.usos.map(m=>({ m, sinal:'−', txt:`usado${m.desc?' — '+escapeHtml(m.desc):''}`, cls:'neg' })),
+    ].sort((a,b)=>a.m.month.localeCompare(b.m.month));
+    const extrasHtml = extras.length ? `<div class="prov-extras">${extras.map(e=>`
+      <div class="invest-history-row">
+        <span class="ihdate">${monthShortLabel(e.m.month)}</span>
+        <span class="ihdesc">${e.txt}</span>
+        <span class="ihamt ${e.cls}">${e.sinal}${fmtBRL(e.m.amount)}</span>
+        <button type="button" class="icon-btn danger" onclick="excluirMovimentoProvisao('${e.m.id}')" aria-label="excluir">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5 7h14M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2m-7 0 1 13a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-13" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>`).join('')}</div>` : '';
+    const sobraHtml = (st.concluida && st.saldo>0)
+      ? `<div class="prov-sobra">sobrou ${fmtBRL(st.saldo)} na caixinha — pode usar em outra provisão (valor avulso) ou aportar no investimento.</div>` : '';
+    return `<div class="panel prov-card${st.concluida?' concluida':''}">
+      <div class="prov-card-head">
+        <div class="prov-card-title">
+          <h3>${escapeHtml(p.name)}</h3>
+          <div class="prov-card-sub">${fmtBRL(p.target)} em ${monthLabelOf(p.dueMonth)}</div>
+        </div>
+        <div class="prov-card-actions">
+          <button type="button" class="icon-btn" onclick="openProvisaoModal('${p.id}')" aria-label="editar">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M4 20l4-1 11-11-3-3L5 16l-1 4Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="icon-btn danger" onclick="excluirProvisao('${p.id}')" aria-label="excluir">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M5 7h14M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2m-7 0 1 13a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-13" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="prov-progress-row"><span>guardado <b>${fmtBRL(st.guardado)}</b> de ${fmtBRL(p.target)}</span>${situacao}</div>
+      <div class="invest-breakdown-bar prov-bar"><div class="invest-breakdown-bar-fill" style="width:${pct}%;"></div></div>
+      <div class="prov-parcelas">${parcelasHtml}</div>
+      ${extrasHtml}
+      ${sobraHtml}
+      ${st.concluida ? '' : `<div class="prov-card-btns">
+        <button type="button" class="btn-secondary" onclick="guardarAvulsoProvisao('${p.id}')">+ guardar valor avulso</button>
+        <button type="button" class="btn-secondary" onclick="usarProvisao('${p.id}')">usar a caixinha</button>
+      </div>`}
+    </div>`;
+  }).join('');
+}
+
+// grava uma ação da caixinha e recarrega as provisões do banco (fonte da verdade)
+async function runProvisaoAction(fn, okMsg, auditMsg){
+  persistInFlight++;
+  try{
+    await fn();
+    const r = await dbListProvisions();
+    if(!r.available) throw new Error('provisões indisponíveis no banco');
+    state.provisions = r.provisions;
+    state.provisionMovements = r.movements;
+    state.provisoesAvailable = r.available;
+    renderProvisoes();
+    renderDashboard();
+    if(auditMsg) dbLogAudit(auditMsg);
+    if(okMsg) showToast(okMsg);
+    return true;
+  }catch(e){
+    showToast('erro ao salvar provisão: '+(e.message||'tente novamente'));
+    return false;
+  }finally{
+    persistInFlight--;
+  }
+}
+function lerValorProvisao(raw){
+  const v = parseAmount(raw);
+  if(isNaN(v) || v<=0){ showToast('valor inválido'); return null; }
+  return Math.round(v*100)/100;
+}
+const fmtInputProvisao = v => (Math.round(v*100)/100).toFixed(2).replace('.', ',');
+
+window.toggleParcelaProvisao = async function(pid, ym){
+  const p = state.provisions.find(x=>x.id===pid);
+  if(!p) return;
+  const st = computeProvisionStatus(p);
+  const parc = st.parcelas.find(x=>x.month===ym);
+  if(!parc) return;
+  if(parc.status==='feita'){
+    const ok = await showDialog({ title:'desmarcar parcela', message:`desmarcar a parcela de ${monthLabelOf(ym)} (${fmtBRL(parc.amount)}) de "${p.name}"? o valor volta pra sobra do mês.`, okLabel:'desmarcar' });
+    if(!ok) return;
+    await runProvisaoAction(async ()=>{ for(const m of parc.movs) await dbDeleteProvisionMovement(m.id); },
+      'parcela desmarcada', `desmarcou parcela de ${monthLabelOf(ym)} (${fmtBRL(parc.amount)}) da provisão "${p.name}"`);
+    return;
+  }
+  const sugerido = parc.status==='pendente' ? parc.amount : (st.falta>0 ? st.falta/(st.pendentes.length+1) : 0);
+  const raw = await showDialog({ title:`guardar parcela — ${p.name}`, message:`quanto você separou pra "${p.name}" em ${monthLabelOf(ym)}? sai da sobra desse mês (não vai pro investimento).`, withInput:true, defaultValue: sugerido>0 ? fmtInputProvisao(sugerido) : '', okLabel:'guardado' });
+  if(raw==null) return;
+  const amount = lerValorProvisao(raw);
+  if(amount==null) return;
+  await runProvisaoAction(()=>dbCreateProvisionMovement({ provisionId:pid, kind:'parcela', month:ym, amount }),
+    'tintin! parcela guardada', `guardou parcela de ${monthLabelOf(ym)} (${fmtBRL(amount)}) na provisão "${p.name}"`);
+};
+window.guardarAvulsoProvisao = async function(pid){
+  const p = state.provisions.find(x=>x.id===pid);
+  if(!p) return;
+  const st = computeProvisionStatus(p);
+  const ymAtual = todayISO().slice(0,7);
+  const raw = await showDialog({ title:`valor avulso — ${p.name}`, message:`ex: parte do 13º, férias ou comissão. sai da sobra de ${monthLabelOf(ymAtual)} (no lugar de ir pro investimento) e as parcelas que faltam são recalculadas.${st.falta>0?` faltam ${fmtBRL(st.falta)}.`:''}`, withInput:true, defaultValue: st.falta>0 ? fmtInputProvisao(st.falta) : '', okLabel:'guardar' });
+  if(raw==null) return;
+  const amount = lerValorProvisao(raw);
+  if(amount==null) return;
+  await runProvisaoAction(()=>dbCreateProvisionMovement({ provisionId:pid, kind:'avulso', month:ymAtual, amount }),
+    'tintin! valor guardado na caixinha', `guardou valor avulso de ${fmtBRL(amount)} na provisão "${p.name}"`);
+};
+window.usarProvisao = async function(pid){
+  const p = state.provisions.find(x=>x.id===pid);
+  if(!p) return;
+  const st = computeProvisionStatus(p);
+  const ymAtual = todayISO().slice(0,7);
+  const raw = await showDialog({ title:`usar a caixinha — ${p.name}`, message:`o gasto chegou? informe quanto foi pago com o dinheiro da caixinha (tem ${fmtBRL(st.saldo)} guardado). esse gasto não entra no realizado nem no teto do mês.`, withInput:true, defaultValue: st.saldo>0 ? fmtInputProvisao(Math.min(st.saldo, p.target)) : '', okLabel:'registrar' });
+  if(raw==null) return;
+  let amount = lerValorProvisao(raw);
+  if(amount==null) return;
+  if(amount > st.saldo + 0.005){
+    if(st.saldo<=0){ showToast('a caixinha está vazia — lance esse gasto no realizado'); return; }
+    const ok = await showDialog({ title:'valor maior que a caixinha', message:`a caixinha tem ${fmtBRL(st.saldo)} e o gasto foi ${fmtBRL(amount)}. registre ${fmtBRL(st.saldo)} aqui e lance a diferença (${fmtBRL(amount-st.saldo)}) no realizado, pra ela contar no mês.`, okLabel:`registrar ${fmtBRL(st.saldo)}` });
+    if(!ok) return;
+    amount = st.saldo;
+  }
+  await runProvisaoAction(()=>dbCreateProvisionMovement({ provisionId:pid, kind:'uso', month:ymAtual, amount }),
+    'tintin! gasto pago com a caixinha', `usou ${fmtBRL(amount)} da provisão "${p.name}"`);
+};
+window.excluirMovimentoProvisao = async function(mid){
+  const m = state.provisionMovements.find(x=>x.id===mid);
+  if(!m) return;
+  const p = state.provisions.find(x=>x.id===m.provisionId);
+  const tipo = m.kind==='uso' ? 'o uso' : 'o valor avulso';
+  const ok = await showDialog({ title:'excluir movimentação', message:`excluir ${tipo} de ${fmtBRL(m.amount)} (${monthLabelOf(m.month)})${p?` de "${p.name}"`:''}?`, okLabel:'excluir' });
+  if(!ok) return;
+  await runProvisaoAction(()=>dbDeleteProvisionMovement(mid), 'movimentação excluída',
+    `excluiu ${tipo} de ${fmtBRL(m.amount)} da provisão "${p?p.name:''}"`);
+};
+window.excluirProvisao = async function(pid){
+  const p = state.provisions.find(x=>x.id===pid);
+  if(!p) return;
+  const st = computeProvisionStatus(p);
+  const ok = await showDialog({ title:'excluir provisão', message:`excluir "${p.name}"?` + (st.saldo>0 ? ` o histórico dos ${fmtBRL(st.saldo)} guardados também é apagado (o dinheiro em si continua onde você guardou).` : ''), okLabel:'excluir' });
+  if(!ok) return;
+  await runProvisaoAction(()=>dbDeleteProvision(pid), 'provisão excluída', `excluiu a provisão "${p.name}" (${fmtBRL(p.target)})`);
+};
+
+/* --- criar/editar provisão --- */
+const provOverlay = document.getElementById('provisaoModalOverlay');
+let editingProvisaoId = null;
+function updateProvisaoPreview(){
+  const target = parseAmount(document.getElementById('provTarget').value);
+  const start = document.getElementById('provStart').value;
+  const due = document.getElementById('provDue').value;
+  const el = document.getElementById('provPreview');
+  if(!(target>0) || !start || !due){ el.textContent = ''; return; }
+  if(due < start){ el.textContent = 'o mês do gasto precisa ser igual ou depois do início.'; return; }
+  const n = monthsBetween(start, due).length;
+  let guardado = 0;
+  if(editingProvisaoId){
+    const p = state.provisions.find(x=>x.id===editingProvisaoId);
+    if(p) guardado = computeProvisionStatus(p).guardado;
+  }
+  el.textContent = guardado>0
+    ? `já guardado ${fmtBRL(guardado)} · faltam ${fmtBRL(Math.max(0, target-guardado))}, divididos pelos meses que ainda não foram guardados`
+    : `${n} ${n===1?'parcela':'parcelas'} de ${fmtBRL(target/n)} (de ${monthLabelOf(start)} a ${monthLabelOf(due)})`;
+}
+window.openProvisaoModal = function(id){
+  editingProvisaoId = id || null;
+  const p = id ? state.provisions.find(x=>x.id===id) : null;
+  const ymAtual = todayISO().slice(0,7);
+  document.getElementById('provModalTitle').textContent = p ? `editar "${p.name}"` : 'nova provisão';
+  document.getElementById('provName').value = p ? p.name : '';
+  document.getElementById('provTarget').value = p ? fmtInputProvisao(p.target) : '';
+  document.getElementById('provStart').value = p ? p.startMonth : ymAtual;
+  document.getElementById('provDue').value = p ? p.dueMonth : '';
+  ['provName','provTarget','provStart','provDue'].forEach(i=>document.getElementById(i).classList.remove('invalid'));
+  updateProvisaoPreview();
+  provOverlay.classList.add('open');
+  setTimeout(()=>document.getElementById('provName').focus(), 60);
+};
+function closeProvisaoModal(){ provOverlay.classList.remove('open'); editingProvisaoId = null; }
+['provTarget','provStart','provDue'].forEach(i=>document.getElementById(i).addEventListener('input', updateProvisaoPreview));
+document.getElementById('btnNovaProvisao').addEventListener('click', ()=>openProvisaoModal());
+document.getElementById('provisaoModalClose').addEventListener('click', closeProvisaoModal);
+document.getElementById('provisaoCancel').addEventListener('click', closeProvisaoModal);
+provOverlay.addEventListener('click', (e)=>{ if(e.target===provOverlay) closeProvisaoModal(); });
+guardAsyncClick(document.getElementById('provisaoSaveBtn'), async ()=>{
+  const els = ['provName','provTarget','provStart','provDue'].map(i=>document.getElementById(i));
+  els.forEach(el=>el.classList.remove('invalid'));
+  const [nameEl, targetEl, startEl, dueEl] = els;
+  const name = nameEl.value.trim();
+  const target = parseAmount(targetEl.value);
+  const startMonth = startEl.value, dueMonth = dueEl.value;
+  const invalids = [];
+  if(!name) invalids.push(nameEl);
+  if(isNaN(target) || target<=0) invalids.push(targetEl);
+  if(!startMonth) invalids.push(startEl);
+  if(!dueMonth || (startMonth && dueMonth<startMonth)) invalids.push(dueEl);
+  if(invalids.length){
+    invalids.forEach(el=>el.classList.add('invalid'));
+    invalids[0].focus();
+    showToast(dueMonth && startMonth && dueMonth<startMonth ? 'o mês do gasto precisa ser igual ou depois do início' : 'preencha os campos destacados em laranja');
+    return;
+  }
+  const data = { name, target: Math.round(target*100)/100, startMonth, dueMonth };
+  const editId = editingProvisaoId;
+  const ok = await runProvisaoAction(
+    ()=> editId ? dbUpdateProvision(editId, data) : dbCreateProvision(data),
+    editId ? 'tintin! provisão atualizada' : 'tintin! provisão criada',
+    editId ? `editou a provisão "${name}" (${fmtBRL(data.target)} em ${monthLabelOf(dueMonth)})` : `criou a provisão "${name}" (${fmtBRL(data.target)} em ${monthLabelOf(dueMonth)})`
+  );
+  if(ok) closeProvisaoModal();
+});
 
 /* ---------------- Saldos ---------------- */
 function daysInMonth(ym){
@@ -2740,6 +3127,8 @@ document.getElementById('btnBackup').addEventListener('click', ()=>{
       previsao: state.budgetItems,
       meses_fechados: state.closedMonths,
       saldo_inicial_manual: state.saldoInicialOverrides,
+      provisoes: state.provisions,
+      provisoes_movimentacoes: state.provisionMovements,
     };
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {type:'application/json'});
     const url = URL.createObjectURL(blob);
@@ -2798,6 +3187,7 @@ async function initApp(){
   renderCategorias();
   renderSaldos();
   renderPrevisao();
+  renderProvisoes();
   appDataReady = true;
   lastDataLoadAt = Date.now();
   // conferência do saldo inicial vem antes dos lembretes (o card é obrigatório)
@@ -2836,6 +3226,7 @@ async function refreshDataIfStale(){
     renderCategorias();
     renderSaldos();
     renderPrevisao();
+    renderProvisoes();
   }catch(e){
     console.error('não foi possível atualizar os dados:', e);
   }finally{
