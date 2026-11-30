@@ -90,7 +90,9 @@ let state = {
   investedBase: 0,
   budgetItems: [],    // [{ id, category, desc, amount, month:"YYYY-MM", seriesId, seriesIndex, seriesTotal }]
   closedMonths: [],    // ["YYYY-MM", ...] months already closed via "fechar mês"
-  saldoInicialOverrides: {}, // { "YYYY-MM": number } — manual override for the Mapa's day-1 saldo inicial
+  saldoInicialOverrides: {}, // { "YYYY-MM": number } — saldo inicial gravado do mês (manual ou travado no início do mês)
+  saldoInicialSources: {},   // { "YYYY-MM": 'manual'|'auto'|'banco' } — 'auto' = previsão travada quando o mês começou; 'banco' = conferido com o saldo real da conta
+  saldoInicialConfirmations: {}, // { "YYYY-MM": { at: ISO, bankValue: number } } — só pros meses com source 'banco'
   dismissedReminders: [],    // ["YYYY-MM-DD", ...] days whose bill reminder popup was already dismissed
   monthNotes: {},            // { "YYYY-MM": string } — observação livre do mês, mostrada no painel
   specialCategories: { investimento: 'Investimento', rendimento: 'Rendimento' } // nomes atuais das categorias marcadas is_investimento/is_rendimento
@@ -159,7 +161,9 @@ async function loadState(){
   state.transactions = data.transactions;
   state.budgetItems = data.budgetItems;
   state.investedBase = data.investedBase;
-  state.saldoInicialOverrides = data.saldoInicialOverrides;
+  state.saldoInicialOverrides = data.saldoInicialOverrides.values;
+  state.saldoInicialSources = data.saldoInicialOverrides.sources;
+  state.saldoInicialConfirmations = data.saldoInicialOverrides.confirmations || {};
   state.closedMonths = data.closedMonths;
   state.dismissedReminders = data.dismissedReminders;
   state.monthNotes = data.monthNotes;
@@ -253,7 +257,12 @@ async function persistCats(){
   catch(e){ showToast('erro ao sincronizar categorias'); }
 }
 async function persistSaldoInicialOverrides(){
-  try{ state.saldoInicialOverrides = await dbListSaldoInicialOverrides(); }
+  try{
+    const r = await dbListSaldoInicialOverrides();
+    state.saldoInicialOverrides = r.values;
+    state.saldoInicialSources = r.sources;
+    state.saldoInicialConfirmations = r.confirmations || {};
+  }
   catch(e){ showToast('erro ao salvar saldo inicial'); }
 }
 async function persistMonthNotes(){
@@ -285,7 +294,9 @@ function snapshotState(){
     budgetItems: state.budgetItems,
     investedBase: state.investedBase,
     closedMonths: state.closedMonths,
-    saldoInicialOverrides: state.saldoInicialOverrides
+    saldoInicialOverrides: state.saldoInicialOverrides,
+    saldoInicialSources: state.saldoInicialSources,
+    saldoInicialConfirmations: state.saldoInicialConfirmations
   }));
 }
 // pushUndo(): pra ações "diff-based" (transações, itens de previsão) — restaurar o
@@ -319,6 +330,8 @@ async function undoLastAction(){
     state.investedBase = snap.investedBase;
     state.closedMonths = snap.closedMonths;
     state.saldoInicialOverrides = snap.saldoInicialOverrides;
+    state.saldoInicialSources = snap.saldoInicialSources;
+    state.saldoInicialConfirmations = snap.saldoInicialConfirmations || {};
     lastSnapshot = null;
     try{ await persistAll(); }catch(e){ /* persistAll() já mostrou o toast de erro específico */ }
   }
@@ -460,9 +473,36 @@ function computeValorInvestido(){
 function txForMonth(ym){
   return state.transactions.filter(t=>t.date.slice(0,7)===ym);
 }
+// saldo inicial do mês: valor gravado (travado no início do mês ou manual);
+// sem valor gravado (mês futuro ainda em planejamento), segue a previsão ao vivo
 function computeSaldoInicialDoMes(ym){
   const auto = computeBudgetTotal(ym, 'despesa');
   return (state.saldoInicialOverrides[ym] != null) ? state.saldoInicialOverrides[ym] : auto;
+}
+function mesJaComecou(ym){ return ym <= todayISO().slice(0,7); }
+// TRAVA DO SALDO INICIAL: enquanto o mês não começou, o saldo inicial acompanha
+// a previsão (é planejamento). Quando o mês começa, o valor da previsão é gravado
+// como 'auto' — a partir daí, mudar a previsão no meio do mês NÃO mexe mais no
+// saldo inicial: o item novo/alterado só aparece nas saídas do dia, e o Mapa mostra
+// a diferença entre o valor travado e a previsão atual. Roda no carregamento do app,
+// então sempre acontece antes de qualquer edição feita dentro do mês.
+async function lockSaldoInicialDosMesesIniciados(){
+  const meses = new Set(state.budgetItems.map(b=>b.month).filter(m=>m && mesJaComecou(m)));
+  for(const ym of meses){
+    if(state.saldoInicialOverrides[ym] != null) continue;
+    const valor = computeBudgetTotal(ym, 'despesa');
+    if(!(valor>0)) continue;
+    try{
+      await dbSetSaldoInicialOverride(ym, valor, 'auto');
+      state.saldoInicialOverrides[ym] = valor;
+      state.saldoInicialSources[ym] = 'auto';
+    }catch(e){
+      // não crítico: sem a trava o mês segue ao vivo pela previsão, como antes
+      // (ex: migração add-saldo-inicial-source.sql ainda não rodada)
+      console.error('não foi possível travar o saldo inicial de '+ym+':', e);
+      return;
+    }
+  }
 }
 function computeSaidasReaisDoMes(ym){
   return txForMonth(ym).filter(t=>t.type==='despesa' && t.category!==catInvestimento()).reduce((s,t)=>s+t.amount,0);
@@ -1580,6 +1620,12 @@ function renderSaldos(){
   const autoInitial = computeBudgetTotal(saldosMonth, 'despesa');
   const hasOverride = state.saldoInicialOverrides[saldosMonth] != null;
   const initial = hasOverride ? state.saldoInicialOverrides[saldosMonth] : autoInitial;
+  const sourceDoMes = hasOverride ? (state.saldoInicialSources[saldosMonth] || 'manual') : null;
+  const isTravado = sourceDoMes==='auto';
+  const conferido = sourceDoMes==='banco' ? (state.saldoInicialConfirmations[saldosMonth] || { at: null }) : null;
+  const diffPrevisao = autoInitial - initial;
+  const previsaoMudou = isTravado && Math.abs(diffPrevisao) >= 0.005;
+  renderSaldoInicialAviso(saldosMonth, { isTravado, previsaoMudou, initial, autoInitial, diffPrevisao });
   const temPrevisaoDespesa = autoInitial>0;
   const temPrevisaoReceita = computeBudgetTotal(saldosMonth, 'receita')>0;
   let saldoInicialDia = initial, totalEntradas = 0, totalSaidas = 0, running = initial;
@@ -1612,7 +1658,17 @@ function renderSaldos(){
     const saldoInicialCell = d===1
       ? `<div style="display:flex;align-items:center;gap:6px;">
           <input type="text" inputmode="decimal" class="saldo-inicial-input" data-month="${saldosMonth}" value="${initial.toFixed(2).replace('.', ',')}">
-          ${hasOverride ? `<button type="button" class="icon-btn" onclick="resetSaldoInicial('${saldosMonth}')" aria-label="voltar ao valor automático" title="voltar ao automático (previsão)">
+          ${isTravado ? `<span class="saldo-inicial-lock" title="travado no início do mês — mudar a previsão não altera mais este valor" aria-label="saldo inicial travado">
+            <svg viewBox="0 0 24 24" fill="none" width="14" height="14"><rect x="5" y="11" width="14" height="9" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </span>` : ''}
+          ${conferido ? `<span class="saldo-inicial-conferido" title="conferido com o saldo do banco em ${fmtDateTimeCurta(conferido.at)}" aria-label="saldo inicial conferido com o banco">
+            <svg viewBox="0 0 24 24" fill="none" width="14" height="14"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            conferido
+          </span>` : ''}
+          ${saldosMonth===today.slice(0,7) ? `<button type="button" class="icon-btn" onclick="openConferenciaSaldo('${saldosMonth}', false)" aria-label="conferir saldo inicial com o banco" title="conferir com o saldo do banco">
+            <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="6" width="18" height="13" rx="2" stroke="currentColor" stroke-width="2"/><path d="M3 10h18M7 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>` : ''}
+          ${(hasOverride && sourceDoMes!=='banco' && (!isTravado || previsaoMudou)) ? `<button type="button" class="icon-btn" onclick="resetSaldoInicial('${saldosMonth}')" aria-label="usar a previsão atual como saldo inicial" title="usar a previsão atual (${fmtBRL(autoInitial)})">
             <svg viewBox="0 0 24 24" fill="none"><path d="M4 4v6h6M20 20v-6h-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 15a8 8 0 0 0 14.5 3M19.5 9A8 8 0 0 0 5 6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           </button>` : ''}
         </div>`
@@ -1643,6 +1699,29 @@ function renderSaldos(){
       <td></td>
     </tr>`;
 }
+// aviso acima do Mapa: se a previsão mudou depois que o mês começou, mostra
+// quanto mudou — é exatamente o valor que agora aparece nas saídas dos dias
+// sem ter sido reservado no dia 1
+function renderSaldoInicialAviso(ym, info){
+  const el = document.getElementById('saldoInicialAviso');
+  if(!el) return;
+  if(!info.previsaoMudou){
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  const mais = info.diffPrevisao > 0;
+  el.hidden = false;
+  el.innerHTML = `
+    <div class="saldo-aviso-txt">
+      <b>a previsão de gastos de ${escapeHtml(monthLabelOf(ym))} mudou depois que o mês começou.</b>
+      o saldo inicial ficou travado em <b>${fmtBRL(info.initial)}</b>, mas a previsão agora soma <b>${fmtBRL(info.autoInitial)}</b>
+      (<b>${fmtBRL(Math.abs(info.diffPrevisao))}</b> ${mais ? 'a mais' : 'a menos'}).
+      ${mais ? 'essa diferença já está descontada nas saídas dos dias, mas não estava reservada no começo do mês.' : 'essa diferença saiu das saídas dos dias, então o saldo do fim do mês fica maior.'}
+      o que mudou aparece no histórico de edições.
+    </div>
+    <button type="button" class="saldo-aviso-btn" onclick="resetSaldoInicial('${ym}')">usar ${fmtBRL(info.autoInitial)} como saldo inicial</button>`;
+}
 document.getElementById('saldosTableBody').addEventListener('change', async (e)=>{
   if(!e.target.classList.contains('saldo-inicial-input')) return;
   const month = e.target.dataset.month;
@@ -1654,18 +1733,18 @@ document.getElementById('saldosTableBody').addEventListener('change', async (e)=
   }
   const hadOverride = Object.prototype.hasOwnProperty.call(state.saldoInicialOverrides, month);
   const oldVal = state.saldoInicialOverrides[month];
+  const oldSource = state.saldoInicialSources[month] || 'manual';
   pushUndo(async ()=>{
     if(hadOverride){
-      state.saldoInicialOverrides[month] = oldVal;
-      try{ await dbSetSaldoInicialOverride(month, oldVal); }catch(err){}
+      try{ await dbSetSaldoInicialOverride(month, oldVal, oldSource); }catch(err){}
     } else {
-      delete state.saldoInicialOverrides[month];
       try{ await dbDeleteSaldoInicialOverride(month); }catch(err){}
     }
     await persistSaldoInicialOverrides();
   });
   state.saldoInicialOverrides[month] = val;
-  try{ await dbSetSaldoInicialOverride(month, val); }catch(err){ showToast('erro ao salvar: '+(err.message||'')); }
+  state.saldoInicialSources[month] = 'manual';
+  try{ await dbSetSaldoInicialOverride(month, val, 'manual'); }catch(err){ showToast('erro ao salvar: '+(err.message||'')); }
   await persistSaldoInicialOverrides();
   renderSaldos();
   dbLogAudit(`alterou o saldo inicial de ${monthLabelOf(month)} ${hadOverride?`de ${fmtBRL(oldVal)} `:''}para ${fmtBRL(val)} (manual)`);
@@ -1677,20 +1756,180 @@ document.getElementById('saldosTableBody').addEventListener('keydown', (e)=>{
     e.target.blur();
   }
 });
+// "usar a previsão atual": mês já começado → trava de novo com a previsão de agora;
+// mês futuro → apaga o valor gravado e volta a acompanhar a previsão ao vivo
 window.resetSaldoInicial = async function(month){
   const oldVal = state.saldoInicialOverrides[month];
+  const oldSource = state.saldoInicialSources[month] || 'manual';
   pushUndo(async ()=>{
-    state.saldoInicialOverrides[month] = oldVal;
-    try{ await dbSetSaldoInicialOverride(month, oldVal); }catch(err){}
+    try{ await dbSetSaldoInicialOverride(month, oldVal, oldSource); }catch(err){}
     await persistSaldoInicialOverrides();
   });
-  delete state.saldoInicialOverrides[month];
-  try{ await dbDeleteSaldoInicialOverride(month); }catch(err){ showToast('erro ao resetar: '+(err.message||'')); }
+  const previsaoAtual = computeBudgetTotal(month, 'despesa');
+  const travar = mesJaComecou(month) && previsaoAtual > 0;
+  try{
+    if(travar) await dbSetSaldoInicialOverride(month, previsaoAtual, 'auto');
+    else await dbDeleteSaldoInicialOverride(month);
+  }catch(err){ showToast('erro ao atualizar: '+(err.message||'')); }
   await persistSaldoInicialOverrides();
   renderSaldos();
-  dbLogAudit(`resetou o saldo inicial manual de ${monthLabelOf(month)} (volta a ser calculado pela previsão)`);
-  showToast('saldo inicial voltou a ser calculado pela previsão', true);
+  renderDashboard();
+  dbLogAudit(travar
+    ? `atualizou o saldo inicial de ${monthLabelOf(month)} de ${fmtBRL(oldVal)} para a previsão atual (${fmtBRL(previsaoAtual)})`
+    : `resetou o saldo inicial manual de ${monthLabelOf(month)} (volta a ser calculado pela previsão)`);
+  showToast(travar ? `tintin! saldo inicial agora é ${fmtBRL(previsaoAtual)}` : 'saldo inicial voltou a ser calculado pela previsão', true);
 };
+/* ---------------- Conferência do saldo inicial com o banco ---------------- */
+// O saldo inicial do Mapa vem da previsão de gastos, mas a conta de verdade quase
+// nunca bate exato (sobra/estouro do mês anterior, transferência arredondada,
+// contas pagas antes do dia 1). No começo do mês, um card OBRIGATÓRIO pergunta o
+// saldo real da conta — já preenchido com a sugestão da previsão — e grava o
+// resultado como saldo inicial 'banco' (conferido). Também dá pra reconferir a
+// qualquer momento pelo botão ao lado do saldo inicial no Mapa.
+//
+// A pessoa informa o saldo de HOJE (o que ela vê no app do banco); o saldo
+// inicial do dia 1 é calculado de trás pra frente, somando de volta o que já
+// saiu e tirando o que já entrou no mês — senão uma conta já paga (ex: lançada
+// em 01/12 e paga no dia 30/11) seria descontada duas vezes no Mapa.
+const CONFERENCIA_SALDO_DESDE = '2026-12'; // meses anteriores não pedem conferência
+function fmtDateTimeCurta(iso){
+  if(!iso) return 'data desconhecida';
+  const d = new Date(iso);
+  if(isNaN(d)) return 'data desconhecida';
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getDate())}/${p(d.getMonth()+1)} às ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function mesPrecisaConferirSaldo(ym){
+  if(ym < CONFERENCIA_SALDO_DESDE) return false;
+  if(ym !== todayISO().slice(0,7)) return false; // só o mês corrente
+  const temValor = state.saldoInicialOverrides[ym] != null;
+  const source = temValor ? (state.saldoInicialSources[ym] || 'manual') : null;
+  // 'banco' = já conferiu; 'manual' = já digitou o valor à mão de propósito
+  if(source==='banco' || source==='manual') return false;
+  return computeBudgetTotal(ym, 'despesa') > 0; // só pra quem usa a previsão
+}
+// o que já foi lançado no mês e, portanto, já mexeu no saldo da conta: tudo até
+// hoje + contas marcadas como pagas pela previsão (mesmo com data futura, o
+// dinheiro já saiu). Mesma regra do Mapa: Investimento fica de fora e, no modo
+// "saldo do dia", as entradas não contam.
+function computeMovimentoJaLancado(ym){
+  const today = todayISO();
+  const txs = txForMonth(ym).filter(t=> t.category!==catInvestimento()
+    && (t.date<=today || (t.tags||[]).includes('pago-da-previsao')));
+  const saidas = txs.filter(t=>t.type==='despesa').reduce((s,t)=>s+t.amount,0);
+  const entradas = saldosMode==='dia' ? 0 : txs.filter(t=>t.type==='receita').reduce((s,t)=>s+t.amount,0);
+  return { saidas, entradas };
+}
+const round2 = v => Math.round(v*100)/100;
+const conferenciaOverlay = document.getElementById('conferenciaSaldoOverlay');
+let conferenciaState = null; // { ym, obrigatorio, mov, resolve }
+function renderConferenciaConta(){
+  if(!conferenciaState) return;
+  const { mov } = conferenciaState;
+  const el = document.getElementById('conferenciaSaldoConta');
+  const banco = parseAmount(document.getElementById('conferenciaSaldoInput').value);
+  if(isNaN(banco)){ el.innerHTML = ''; return; }
+  const inicial = round2(banco + mov.saidas - mov.entradas);
+  const mesNome = monthLabelOf(conferenciaState.ym).split(' ')[0];
+  const linhas = [`<div class="linha"><span>saldo na conta hoje</span><span>${fmtBRL(banco)}</span></div>`];
+  if(mov.saidas>0) linhas.push(`<div class="linha"><span>+ já pago em ${escapeHtml(mesNome)}</span><span>${fmtBRL(mov.saidas)}</span></div>`);
+  if(mov.entradas>0) linhas.push(`<div class="linha"><span>− já recebido em ${escapeHtml(mesNome)}</span><span>${fmtBRL(mov.entradas)}</span></div>`);
+  linhas.push(`<div class="linha total"><span>saldo inicial do mapa</span><span>${fmtBRL(inicial)}</span></div>`);
+  el.innerHTML = linhas.join('');
+}
+// obrigatorio=true: card do começo do mês — sem fechar, sem clicar fora.
+// Devolve uma promessa que resolve quando a pessoa confirma (ou fecha, se opcional).
+window.openConferenciaSaldo = function(ym, obrigatorio){
+  return new Promise(resolve=>{
+    if(conferenciaState && conferenciaState.resolve) conferenciaState.resolve(false);
+    const mov = computeMovimentoJaLancado(ym);
+    const previsao = computeBudgetTotal(ym, 'despesa');
+    // a sugestão é "quanto deveria ter na conta hoje": no card do começo do mês,
+    // parte da previsão; ao reconferir, parte do saldo inicial atual do Mapa
+    const base = obrigatorio ? previsao : computeSaldoInicialDoMes(ym);
+    const sugestao = round2(base - mov.saidas + mov.entradas);
+    conferenciaState = { ym, obrigatorio, mov, resolve };
+    const mesLabel = monthLabelOf(ym);
+    document.getElementById('conferenciaSaldoMsg').innerHTML = obrigatorio
+      ? `<b>${escapeHtml(mesLabel)} começou!</b> abra o app do banco e confira o saldo da conta que você usa pros gastos do mês. é ele que vira o saldo inicial do mapa.`
+      : `confira no app do banco e digite o saldo atual — o saldo inicial de <b>${escapeHtml(mesLabel)}</b> no mapa é recalculado a partir dele.`;
+    const temMov = mov.saidas>0 || mov.entradas>0;
+    document.getElementById('conferenciaSaldoSugestao').textContent = obrigatorio
+      ? `sugestão: previsão de gastos de ${mesLabel} (${fmtBRL(previsao)})${temMov?', descontando o que já foi lançado':''}. se a conta mostra outro valor, digite o valor da conta.`
+      : `sugestão: o saldo que o mapa espera pra hoje. se a conta mostra outro valor, digite o valor da conta.`;
+    const input = document.getElementById('conferenciaSaldoInput');
+    input.value = sugestao.toFixed(2).replace('.', ',');
+    input.classList.remove('invalid');
+    document.getElementById('conferenciaSaldoClose').style.display = obrigatorio ? 'none' : '';
+    renderConferenciaConta();
+    conferenciaOverlay.classList.add('open');
+    setTimeout(()=>{ input.focus(); input.select(); }, 60);
+  });
+};
+function closeConferenciaSaldo(confirmed){
+  conferenciaOverlay.classList.remove('open');
+  const st = conferenciaState;
+  conferenciaState = null;
+  if(st && st.resolve) st.resolve(confirmed);
+}
+document.getElementById('conferenciaSaldoInput').addEventListener('input', (e)=>{
+  e.target.classList.remove('invalid');
+  renderConferenciaConta();
+});
+document.getElementById('conferenciaSaldoInput').addEventListener('keydown', (e)=>{
+  if(e.key==='Enter'){ e.preventDefault(); document.getElementById('conferenciaSaldoOk').click(); }
+});
+document.getElementById('conferenciaSaldoClose').addEventListener('click', ()=>{
+  if(conferenciaState && !conferenciaState.obrigatorio) closeConferenciaSaldo(false);
+});
+conferenciaOverlay.addEventListener('click', (e)=>{
+  if(e.target===conferenciaOverlay && conferenciaState && !conferenciaState.obrigatorio) closeConferenciaSaldo(false);
+});
+guardAsyncClick(document.getElementById('conferenciaSaldoOk'), async ()=>{
+  if(!conferenciaState) return;
+  const { ym, mov } = conferenciaState;
+  const input = document.getElementById('conferenciaSaldoInput');
+  const banco = parseAmount(input.value);
+  if(isNaN(banco)){
+    input.classList.add('invalid');
+    input.focus();
+    showToast('digite o saldo da conta (pode ser o valor sugerido)');
+    return;
+  }
+  const inicial = round2(banco + mov.saidas - mov.entradas);
+  const previsao = computeBudgetTotal(ym, 'despesa');
+  const hadOverride = state.saldoInicialOverrides[ym] != null;
+  const oldVal = state.saldoInicialOverrides[ym];
+  let gravouComo;
+  try{
+    gravouComo = await dbConfirmSaldoInicial(ym, inicial, round2(banco));
+  }catch(err){
+    showToast('erro ao salvar o saldo: '+(err && err.message ? err.message : 'tente novamente'));
+    return; // card continua aberto pra tentar de novo
+  }
+  await persistSaldoInicialOverrides();
+  // conferência substitui qualquer "desfazer" pendente que mexa no saldo inicial
+  lastSnapshot = null; lastUndoFn = null;
+  closeConferenciaSaldo(true);
+  renderSaldos();
+  renderDashboard();
+  const partes = [`saldo na conta ${fmtBRL(banco)}`];
+  if(mov.saidas>0) partes.push(`+ ${fmtBRL(mov.saidas)} já pagos`);
+  if(mov.entradas>0) partes.push(`− ${fmtBRL(mov.entradas)} já recebidos`);
+  dbLogAudit(`${gravouComo==='banco'?'conferiu':'definiu'} o saldo inicial de ${monthLabelOf(ym)} com o banco: ${fmtBRL(inicial)} (${partes.join(' ')}; previsão era ${fmtBRL(previsao)}${hadOverride && Math.abs(oldVal-inicial)>=0.005 ? `; antes estava ${fmtBRL(oldVal)}` : ''})`);
+  const diff = round2(inicial - previsao);
+  showToast(Math.abs(diff)<0.005
+    ? 'tintin! saldo inicial conferido — bate com a previsão'
+    : `tintin! saldo inicial conferido — ${fmtBRL(Math.abs(diff))} ${diff>0?'a mais':'a menos'} que a previsão`, true);
+});
+// chamado ao abrir o app e ao voltar pra ele (o mês pode ter virado com o app aberto)
+async function checkConferenciaSaldo(){
+  const ym = todayISO().slice(0,7);
+  if(!mesPrecisaConferirSaldo(ym)) return;
+  if(conferenciaOverlay.classList.contains('open')) return;
+  await openConferenciaSaldo(ym, true);
+}
+
 const dayDetailsOverlay = document.getElementById('dayDetailsOverlay');
 let dayDetailsState = null; // {dateStr, type} of the currently open modal, for in-place refresh
 function renderDayDetailsModal(dateStr, type){
@@ -2534,6 +2773,9 @@ function escapeAttr(s){ return String(s).replace(/'/g, "\\'"); }
 })();
 
 /* ---------------- Init ---------------- */
+let appDataReady = false;   // usados pelo recarregamento automático (refreshDataIfStale)
+let lastDataLoadAt = 0;
+let refreshingData = false;
 async function initApp(){
   currentMonth = todayISO().slice(0,7);
   saldosMonth = currentMonth;
@@ -2543,6 +2785,7 @@ async function initApp(){
     showToast('não foi possível carregar seus dados — verifique sua conexão e recarregue a página. ('+(e.message||'')+')');
     return;
   }
+  await lockSaldoInicialDosMesesIniciados();
   if(!allMonthsSorted().includes(currentMonth)){
     const months = allMonthsSorted();
     if(months.length) currentMonth = months[months.length-1];
@@ -2555,8 +2798,54 @@ async function initApp(){
   renderCategorias();
   renderSaldos();
   renderPrevisao();
+  appDataReady = true;
+  lastDataLoadAt = Date.now();
+  // conferência do saldo inicial vem antes dos lembretes (o card é obrigatório)
+  await checkConferenciaSaldo();
   if(!checkDailyReminder()) checkInvestReminder();
 }
+
+/* ---------------- Recarregar ao voltar pro app ---------------- */
+// O app só busca os dados do banco ao abrir. Quem usa PC e celular ao mesmo
+// tempo ficava com uma das telas desatualizada (ex: o celular aberto desde
+// ontem não vê o ajuste de previsão feito hoje no PC) — e qualquer ação nela
+// partia de dados velhos. Agora, ao voltar pro app (trocar de aba, desbloquear
+// o celular, focar a janela), recarrega tudo do banco. Nunca recarrega no meio
+// de uma ação: com algum modal aberto ou gravação em andamento, espera a
+// próxima volta pro app.
+const REFRESH_MIN_INTERVAL_MS = 15000;
+async function refreshDataIfStale(){
+  if(!appDataReady || refreshingData) return;
+  if(document.visibilityState!=='visible') return;
+  if(Date.now()-lastDataLoadAt < REFRESH_MIN_INTERVAL_MS) return;
+  if(persistInFlight>0) return;
+  if(document.querySelector('.modal-overlay.open')) return;
+  if(document.querySelector('[data-busy="1"]')) return;
+  refreshingData = true;
+  try{
+    await loadState();
+    lastDataLoadAt = Date.now();
+    // o "desfazer" guardava uma foto do estado antigo — restaurar ela agora
+    // regravaria dados desatualizados, então descarta
+    lastSnapshot = null;
+    lastUndoFn = null;
+    // se o mês virou com o app aberto, trava o saldo inicial do mês novo agora
+    await lockSaldoInicialDosMesesIniciados();
+    renderDashboard();
+    renderRealizado();
+    renderCategorias();
+    renderSaldos();
+    renderPrevisao();
+  }catch(e){
+    console.error('não foi possível atualizar os dados:', e);
+  }finally{
+    refreshingData = false;
+  }
+  checkConferenciaSaldo(); // se o mês virou com o app aberto, pede a conferência agora
+}
+document.addEventListener('visibilitychange', refreshDataIfStale);
+window.addEventListener('focus', refreshDataIfStale);
+window.addEventListener('pageshow', (e)=>{ if(e.persisted) refreshDataIfStale(); });
 // o app só carrega dados depois que auth.js confirma que o usuário está logado.
 // antes disso, checa se a conta ainda precisa passar pelo onboarding — se a
 // checagem falhar por qualquer motivo, nunca trava o usuário: segue pro painel.

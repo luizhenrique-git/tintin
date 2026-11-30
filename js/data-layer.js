@@ -319,19 +319,46 @@ async function dbCompleteOnboarding(){
 }
 
 // ---------------------------------------------------------------------
-// SALDO INICIAL (overrides manuais por mês)
+// SALDO INICIAL (por mês)
+// source 'manual' = digitado no Mapa; 'auto' = previsão travada quando o mês
+// começou (ver lockSaldoInicialDosMesesIniciados() no app.js)
 // ---------------------------------------------------------------------
 async function dbListSaldoInicialOverrides(){
   const { data, error } = await supabaseClient.from('saldo_inicial_overrides').select('*');
   if(error) throw error;
-  const out = {};
-  (data||[]).forEach(r => out[r.month] = Number(r.value));
-  return out;
+  const values = {}, sources = {}, confirmations = {};
+  (data||[]).forEach(r => {
+    values[r.month] = Number(r.value);
+    sources[r.month] = r.source || 'manual';
+    if(r.source==='banco' && r.confirmed_at){
+      confirmations[r.month] = { at: r.confirmed_at, bankValue: r.bank_value!=null ? Number(r.bank_value) : null };
+    }
+  });
+  return { values, sources, confirmations };
 }
-async function dbSetSaldoInicialOverride(month, value){
-  const { error } = await supabaseClient.from('saldo_inicial_overrides')
-    .upsert({ user_id: currentUser.id, month, value, updated_at: new Date().toISOString() }, { onConflict: 'user_id,month' });
+async function dbSetSaldoInicialOverride(month, value, source='manual'){
+  // ao gravar manual/auto, limpa os dados de conferência (o valor deixou de ser o conferido)
+  const row = { user_id: currentUser.id, month, value, source, updated_at: new Date().toISOString(), confirmed_at: null, bank_value: null };
+  let { error } = await supabaseClient.from('saldo_inicial_overrides').upsert(row, { onConflict: 'user_id,month' });
+  if(error && /confirmed_at|bank_value/.test(error.message||'')){
+    // migração add-saldo-inicial-conferido.sql ainda não rodada: grava sem as colunas novas
+    delete row.confirmed_at; delete row.bank_value;
+    ({ error } = await supabaseClient.from('saldo_inicial_overrides').upsert(row, { onConflict: 'user_id,month' }));
+  }
   if(error) throw error;
+}
+// saldo inicial conferido com o banco (card do começo do mês / botão no Mapa).
+// Se a migração add-saldo-inicial-conferido.sql ainda não rodou, cai pra 'manual'
+// (o valor certo fica gravado do mesmo jeito; só perde o selo de "conferido").
+async function dbConfirmSaldoInicial(month, value, bankValue){
+  const now = new Date().toISOString();
+  const { error } = await supabaseClient.from('saldo_inicial_overrides').upsert({
+    user_id: currentUser.id, month, value, source: 'banco', confirmed_at: now, bank_value: bankValue, updated_at: now,
+  }, { onConflict: 'user_id,month' });
+  if(!error) return 'banco';
+  console.error('conferência do saldo inicial sem a migração nova, gravando como manual:', error);
+  await dbSetSaldoInicialOverride(month, value, 'manual');
+  return 'manual';
 }
 async function dbDeleteSaldoInicialOverride(month){
   const { error } = await supabaseClient.from('saldo_inicial_overrides').delete().eq('month', month);

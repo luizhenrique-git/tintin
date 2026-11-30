@@ -260,6 +260,7 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M9 6l6 6-6 6" stroke="#10231A" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
     </div>
+    <div id="saldoInicialAviso" class="saldo-aviso" role="status" hidden></div>
     <div class="panel" style="padding:0;overflow-x:auto;">
       <table class="tx-table saldos-table">
         <thead><tr><th>dia</th><th>saldo inicial</th><th>entradas</th><th>saídas</th>
@@ -668,6 +669,24 @@
     </div>
 
     <div id="simResult" style="display:none;"></div>
+  </div>
+</div>
+
+<!-- CONFERÊNCIA DO SALDO INICIAL (obrigatória no começo do mês; também aberta pelo Mapa) -->
+<div class="modal-overlay" id="conferenciaSaldoOverlay">
+  <div class="modal" style="max-width:420px;">
+    <button class="close-x" id="conferenciaSaldoClose" aria-label="fechar">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+    </button>
+    <h2>quanto tem na sua conta agora?</h2>
+    <p class="dialog-msg" id="conferenciaSaldoMsg"></p>
+    <div class="field">
+      <label for="conferenciaSaldoInput">saldo da conta hoje (R$)</label>
+      <input type="text" inputmode="decimal" id="conferenciaSaldoInput" placeholder="0,00">
+    </div>
+    <p class="conferencia-sugestao" id="conferenciaSaldoSugestao"></p>
+    <div class="conferencia-conta" id="conferenciaSaldoConta"></div>
+    <button type="button" class="btn-primary" id="conferenciaSaldoOk" style="width:100%;justify-content:center;">confirmar</button>
   </div>
 </div>
 
